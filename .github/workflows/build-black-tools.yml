@@ -1,132 +1,147 @@
-name: Build Kyanite Black Tools
+name: Build Kyanite Black tools
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag"
+        description: GitHub Release tag to create or update
         required: true
-        default: "tools-v1.0.0"
-        type: string
-
+        default: tools-v1.0.0
   push:
     tags:
-      - "tools-v*"
+      - 'tools-v*'
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-tools-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   GITLEAKS_VERSION: v8.30.1
+  DIRSTALK_VERSION: 1.3.3
+  NUCLEI_VERSION: v3.11.1
+  GO_VERSION: '1.27.3'
 
 jobs:
-  build-gitleaks:
-    name: Build Gitleaks (${{ matrix.arch }})
+  build:
+    name: Build Linux ${{ matrix.asset_arch }}
     runs-on: ubuntu-latest
-
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - asset_arch: amd64
             goarch: amd64
-            goarm: ""
-          - arch: arm64
+            goarm: ''
+          - asset_arch: arm64
             goarch: arm64
-            goarm: ""
-          - arch: armv7
+            goarm: ''
+          - asset_arch: armv7
             goarch: arm
-            goarm: "7"
+            goarm: '7'
 
     steps:
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: "1.25.x"
+          go-version: '1.27.3'
           cache: false
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git make
+      - name: Show toolchain
+        run: go version
 
-      - name: Clone Gitleaks
-        run: |
-          git clone \
-            --branch "$GITLEAKS_VERSION" \
-            --depth 1 \
-            https://github.com/gitleaks/gitleaks.git
-
-      # Ejecutamos el Makefile oficial en el entorno nativo.
-      # Así go generate puede ejecutar sus herramientas correctamente.
-      - name: Build with official Makefile
-        working-directory: gitleaks
-        run: |
-          make build
-          ./gitleaks version
-
-      # Compilación cruzada para la arquitectura solicitada.
-      - name: Cross compile
-        working-directory: gitleaks
+      - name: Build Gitleaks
         env:
-          GOOS: linux
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
-          CGO_ENABLED: "0"
+          GOOS: linux
+          CGO_ENABLED: '0'
         run: |
-          VERSION="$(git tag --sort=-v:refname | head -n 1)"
+          git clone --depth 1 --branch "$GITLEAKS_VERSION" https://github.com/gitleaks/gitleaks.git gitleaks
+          cd gitleaks
+          go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/gitleaks-linux-${{ matrix.asset_arch }}" .
 
-          mkdir -p ../dist
-
-          go build \
-            -trimpath \
-            -ldflags "-s -w -X=github.com/zricethezav/gitleaks/v8/version.Version=${VERSION}" \
-            -o "../dist/gitleaks-linux-${{ matrix.arch }}" \
-            .
-
-          chmod +x "../dist/gitleaks-linux-${{ matrix.arch }}"
-
-      - name: Verify binary
+      - name: Build Dirstalk
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          GOOS: linux
+          CGO_ENABLED: '0'
         run: |
-          file "dist/gitleaks-linux-${{ matrix.arch }}"
-          test -s "dist/gitleaks-linux-${{ matrix.arch }}"
+          git clone --depth 1 --branch "$DIRSTALK_VERSION" https://github.com/stefanoj3/dirstalk.git dirstalk
+          cd dirstalk
+          go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/dirstalk-linux-${{ matrix.asset_arch }}" ./cmd/dirstalk
 
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+      - name: Build Nuclei
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: |
+          git clone --depth 1 --branch "$NUCLEI_VERSION" https://github.com/projectdiscovery/nuclei.git nuclei
+          cd nuclei
+          go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/nuclei-linux-${{ matrix.asset_arch }}" ./cmd/nuclei
+
+      - name: Verify binaries
+        run: |
+          file gitleaks-linux-${{ matrix.asset_arch }} dirstalk-linux-${{ matrix.asset_arch }} nuclei-linux-${{ matrix.asset_arch }}
+          test -s gitleaks-linux-${{ matrix.asset_arch }}
+          test -s dirstalk-linux-${{ matrix.asset_arch }}
+          test -s nuclei-linux-${{ matrix.asset_arch }}
+
+      - name: Upload architecture binaries
+        uses: actions/upload-artifact@v6
         with:
-          name: gitleaks-${{ matrix.arch }}
-          path: dist/gitleaks-linux-${{ matrix.arch }}
+          name: tools-${{ matrix.asset_arch }}
+          path: |
+            gitleaks-linux-${{ matrix.asset_arch }}
+            dirstalk-linux-${{ matrix.asset_arch }}
+            nuclei-linux-${{ matrix.asset_arch }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   release:
-    name: Publish GitHub Release
+    name: Publish tools release
+    needs: build
     runs-on: ubuntu-latest
-    needs: build-gitleaks
-
     steps:
-      - name: Download all binaries
-        uses: actions/download-artifact@v4
+      - name: Download all architecture binaries
+        uses: actions/download-artifact@v7
         with:
-          pattern: gitleaks-*
           path: dist
+          pattern: tools-*
           merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate SHA256SUMS
         working-directory: dist
-        run: |
-          chmod +x gitleaks-linux-*
-          sha256sum gitleaks-linux-* > SHA256SUMS
-          cat SHA256SUMS
+        run: sha256sum *-linux-* > SHA256SUMS
 
-      - name: Publish release
+      - name: Select release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          name: Kyanite Black Tools ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Kyanite Black tools ${{ steps.tag.outputs.tag }}
+          make_latest: false
+          fail_on_unmatched_files: true
           files: |
-            dist/gitleaks-linux-amd64
-            dist/gitleaks-linux-arm64
-            dist/gitleaks-linux-armv7
+            dist/gitleaks-linux-*
+            dist/dirstalk-linux-*
+            dist/nuclei-linux-*
             dist/SHA256SUMS
