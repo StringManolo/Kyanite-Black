@@ -187,7 +187,7 @@ fi
 # Install Python.
 info "Installing Python pip..."
 
-if run_logged kpkg add python3-pip; then
+if run_logged kpkg add python3-pip --force; then
     success "Python pip installed."
 else
     error "Python pip installation failed."

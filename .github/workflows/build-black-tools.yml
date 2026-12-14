@@ -1,129 +1,132 @@
-name: Build Kyanite Black tools
+name: Build Kyanite Black Tools
 
 on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag"
+        required: true
+        default: "tools-v1.0.0"
+        type: string
+
   push:
     tags:
       - "tools-v*"
-  workflow_dispatch:
 
 permissions:
   contents: write
 
+env:
+  GITLEAKS_VERSION: v8.30.1
+
 jobs:
-  build:
-    name: Build Linux ${{ matrix.asset_arch }}
+  build-gitleaks:
+    name: Build Gitleaks (${{ matrix.arch }})
     runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goarch: amd64
-            asset_arch: amd64
+          - arch: amd64
+            goarch: amd64
             goarm: ""
-          - goarch: arm64
-            asset_arch: arm64
+          - arch: arm64
+            goarch: arm64
             goarm: ""
-          - goarch: arm
-            asset_arch: armv7
+          - arch: armv7
+            goarch: arm
             goarm: "7"
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go
+      - name: Install Go
         uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version: "1.25.x"
+          cache: false
 
-      - name: Configure cross compilation
-        shell: bash
+      - name: Install build dependencies
         run: |
-          echo "GOOS=linux" >> "$GITHUB_ENV"
-          echo "GOARCH=${{ matrix.goarch }}" >> "$GITHUB_ENV"
-          echo "GOARM=${{ matrix.goarm }}" >> "$GITHUB_ENV"
-          echo "CGO_ENABLED=0" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y git make
 
-      - name: Prepare output directory
-        run: mkdir -p dist
-
-      - name: Build Gitleaks
+      - name: Clone Gitleaks
         run: |
-          go install github.com/gitleaks/gitleaks/v8@latest
+          git clone \
+            --branch "$GITLEAKS_VERSION" \
+            --depth 1 \
+            https://github.com/gitleaks/gitleaks.git
 
-          install -m 755 \
-            "$(go env GOPATH)/bin/gitleaks" \
-            "dist/gitleaks-linux-${{ matrix.asset_arch }}"
-
-      - name: Build Dirstalk
+      # Ejecutamos el Makefile oficial en el entorno nativo.
+      # Así go generate puede ejecutar sus herramientas correctamente.
+      - name: Build with official Makefile
+        working-directory: gitleaks
         run: |
-          git clone --depth 1 \
-            https://github.com/stefanoj3/dirstalk.git \
-            /tmp/dirstalk
+          make build
+          ./gitleaks version
 
-          cd /tmp/dirstalk
+      # Compilación cruzada para la arquitectura solicitada.
+      - name: Cross compile
+        working-directory: gitleaks
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          CGO_ENABLED: "0"
+        run: |
+          VERSION="$(git tag --sort=-v:refname | head -n 1)"
+
+          mkdir -p ../dist
 
           go build \
             -trimpath \
-            -ldflags="-s -w" \
-            -o "$GITHUB_WORKSPACE/dist/dirstalk-linux-${{ matrix.asset_arch }}" \
+            -ldflags "-s -w -X=github.com/zricethezav/gitleaks/v8/version.Version=${VERSION}" \
+            -o "../dist/gitleaks-linux-${{ matrix.arch }}" \
             .
 
-      - name: Build Nuclei
+          chmod +x "../dist/gitleaks-linux-${{ matrix.arch }}"
+
+      - name: Verify binary
         run: |
-          go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+          file "dist/gitleaks-linux-${{ matrix.arch }}"
+          test -s "dist/gitleaks-linux-${{ matrix.arch }}"
 
-          install -m 755 \
-            "$(go env GOPATH)/bin/nuclei" \
-            "dist/nuclei-linux-${{ matrix.asset_arch }}"
-
-      - name: Verify generated binaries
-        run: |
-          set -eu
-
-          for binary in dist/*; do
-            test -s "$binary"
-            chmod 755 "$binary"
-            echo "Generated: $binary"
-            file "$binary"
-          done
-
-      - name: Upload architecture artifacts
+      - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: black-tools-${{ matrix.asset_arch }}
-          path: dist/*
+          name: gitleaks-${{ matrix.arch }}
+          path: dist/gitleaks-linux-${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 7
 
   release:
-    name: Publish binaries
-    needs: build
+    name: Publish GitHub Release
     runs-on: ubuntu-latest
-
-    if: startsWith(github.ref, 'refs/tags/tools-v')
+    needs: build-gitleaks
 
     steps:
-      - name: Download all architecture artifacts
+      - name: Download all binaries
         uses: actions/download-artifact@v4
         with:
+          pattern: gitleaks-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Generate checksums
+        working-directory: dist
         run: |
-          cd dist
-          sha256sum * > SHA256SUMS
+          chmod +x gitleaks-linux-*
+          sha256sum gitleaks-linux-* > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          name: Kyanite Black Tools ${{ github.ref_name }}
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          name: Kyanite Black Tools ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          files: dist/*
-          fail_on_unmatched_files: true
-          make_latest: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          files: |
+            dist/gitleaks-linux-amd64
+            dist/gitleaks-linux-arm64
+            dist/gitleaks-linux-armv7
+            dist/SHA256SUMS

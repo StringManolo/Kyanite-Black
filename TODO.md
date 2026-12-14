@@ -6,7 +6,7 @@
 
 ### APK
 - Includes Own Icon, fork of debianlivecd4android that removes useles stuff and settings ui (autostarts)
-
+- Includes own desktop wallpaper and theme
 
 
 ### Packages
@@ -27,3 +27,5 @@
 
 ##### Feroxbuster
 - Add support for arm32
+
+##### Add impulse
