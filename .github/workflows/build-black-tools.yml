@@ -1,0 +1,129 @@
+name: Build Kyanite Black tools
+
+on:
+  push:
+    tags:
+      - "tools-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux ${{ matrix.asset_arch }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            asset_arch: amd64
+            goarm: ""
+          - goarch: arm64
+            asset_arch: arm64
+            goarm: ""
+          - goarch: arm
+            asset_arch: armv7
+            goarm: "7"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Configure cross compilation
+        shell: bash
+        run: |
+          echo "GOOS=linux" >> "$GITHUB_ENV"
+          echo "GOARCH=${{ matrix.goarch }}" >> "$GITHUB_ENV"
+          echo "GOARM=${{ matrix.goarm }}" >> "$GITHUB_ENV"
+          echo "CGO_ENABLED=0" >> "$GITHUB_ENV"
+
+      - name: Prepare output directory
+        run: mkdir -p dist
+
+      - name: Build Gitleaks
+        run: |
+          go install github.com/gitleaks/gitleaks/v8@latest
+
+          install -m 755 \
+            "$(go env GOPATH)/bin/gitleaks" \
+            "dist/gitleaks-linux-${{ matrix.asset_arch }}"
+
+      - name: Build Dirstalk
+        run: |
+          git clone --depth 1 \
+            https://github.com/stefanoj3/dirstalk.git \
+            /tmp/dirstalk
+
+          cd /tmp/dirstalk
+
+          go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o "$GITHUB_WORKSPACE/dist/dirstalk-linux-${{ matrix.asset_arch }}" \
+            .
+
+      - name: Build Nuclei
+        run: |
+          go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+
+          install -m 755 \
+            "$(go env GOPATH)/bin/nuclei" \
+            "dist/nuclei-linux-${{ matrix.asset_arch }}"
+
+      - name: Verify generated binaries
+        run: |
+          set -eu
+
+          for binary in dist/*; do
+            test -s "$binary"
+            chmod 755 "$binary"
+            echo "Generated: $binary"
+            file "$binary"
+          done
+
+      - name: Upload architecture artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: black-tools-${{ matrix.asset_arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish binaries
+    needs: build
+    runs-on: ubuntu-latest
+
+    if: startsWith(github.ref, 'refs/tags/tools-v')
+
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Kyanite Black Tools ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
